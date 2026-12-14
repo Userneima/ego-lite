@@ -514,3 +514,31 @@ test("#854 extension targets are filtered from Target.getTargets and blocked acr
     },
   );
 });
+
+test("#848 method-prefixed Runtime.evaluate Internal error still converts to EGO_PAGE_EVALUATION_TIMED_OUT", async () => {
+  let clock = 1_000;
+  const services = makeServices({
+    onCdp(method) {
+      if (method === "Runtime.evaluate") {
+        clock += 1_500;
+        throw Object.assign(new Error("Runtime.evaluate: Internal error"), {
+          code: -32603,
+          method: "Runtime.evaluate",
+        });
+      }
+      return {};
+    },
+  });
+  services.now = () => clock;
+  const task = createTaskSpaceHandle(
+    { id: 11, name: "eval-timeout", ownership: "agent" },
+    services,
+  );
+  const page = task.page("p1");
+  await assert.rejects(
+    () => page.evaluate(() => 1, undefined, { timeout: 1_500 }),
+    (err) =>
+      err.code === "EGO_PAGE_EVALUATION_TIMED_OUT" &&
+      err.executionStopped === true,
+  );
+});

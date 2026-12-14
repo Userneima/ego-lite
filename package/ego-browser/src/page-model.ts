@@ -4605,7 +4605,9 @@ function isProtocolExecutionTimeout(
     (/Execution was terminated|Script execution timed out/i.test(
       error.message,
     ) ||
-      (error.message === "Internal error" &&
+      (/^(?:Runtime\.evaluate:\s*)?Internal error(?:\s*\(|$)/.test(
+        error.message,
+      ) &&
         timeoutMs !== undefined &&
         timeoutMs >= 1_000 &&
         elapsedMs !== undefined &&
