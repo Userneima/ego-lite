@@ -45,11 +45,23 @@ const profileWideAllowance = new AsyncLocalStorage<ProfileWideAllowance>();
 const RAW_SEND_GUARDED = Symbol.for("egoBrowser.rawSendCdpGuarded");
 const knownExtensionTargetIds = new Set<string>();
 
+// Chromium's built-in PDF viewer component extension (kPdfExtensionId).
+// Regular pages rendering PDFs embed it as an OOPIF target and require
+// standard SDK attachment for snapshot(), click(), and download().
+const CHROMIUM_PDF_VIEWER_ORIGIN =
+  "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai";
+
 export function isExtensionTargetUrl(url: unknown): boolean {
-  return (
-    typeof url === "string" &&
-    url.trim().toLowerCase().startsWith("chrome-extension://")
-  );
+  if (typeof url !== "string") return false;
+  const normalized = url.trim().toLowerCase();
+  if (!normalized.startsWith("chrome-extension://")) return false;
+  if (
+    normalized === CHROMIUM_PDF_VIEWER_ORIGIN ||
+    normalized.startsWith(`${CHROMIUM_PDF_VIEWER_ORIGIN}/`)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function registerKnownTargetInfo(info: unknown): void {

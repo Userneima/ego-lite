@@ -412,6 +412,11 @@ test("#854 extension targets are filtered from Target.getTargets and blocked acr
   const sampleTargets = [
     { targetId: "t1", type: "page", url: "https://example.com/" },
     {
+      targetId: "pdf-frame",
+      type: "iframe",
+      url: "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html",
+    },
+    {
       targetId: "ext-sw",
       type: "service_worker",
       url: "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/background.js",
@@ -425,15 +430,18 @@ test("#854 extension targets are filtered from Target.getTargets and blocked acr
 
   await withMockRuntime(
     async () => {
-      // User-facing cdp() filters out extension targets by default.
+      // User-facing cdp() keeps regular pages and built-in Chromium PDF viewer, filtering third-party extensions.
       const filtered = await cdp("Target.getTargets", {});
-      assert.deepEqual(filtered.targetInfos, [sampleTargets[0]]);
+      assert.deepEqual(filtered.targetInfos, [
+        sampleTargets[0],
+        sampleTargets[1],
+      ]);
 
       // Explicit allowProfileWide sees all targets.
       const unfiltered = await cdp("Target.getTargets", {}, undefined, {
         allowProfileWide: true,
       });
-      assert.equal(unfiltered.targetInfos.length, 3);
+      assert.equal(unfiltered.targetInfos.length, 4);
 
       // Attaching/activating/closing a known extension targetId or messaging it directly is blocked.
       for (const [method, params] of [
@@ -467,14 +475,19 @@ test("#854 extension targets are filtered from Target.getTargets and blocked acr
         );
       }
 
-      // Attaching to regular page target works normally.
+      // Attaching to regular page target and built-in Chromium PDF viewer target works normally.
       const attached = await cdp("Target.attachToTarget", {
         targetId: "t1",
         flatten: true,
       });
       assert.equal(attached.sessionId, "s-page");
+      const attachedPdf = await cdp("Target.attachToTarget", {
+        targetId: "pdf-frame",
+        flatten: true,
+      });
+      assert.equal(attachedPdf.sessionId, "s-page");
 
-      // TaskSpace.cdp and Page.cdp also filter chrome-extension:// targets by default.
+      // TaskSpace.cdp and Page.cdp also filter third-party chrome-extension:// targets by default.
       const services = makeServices({
         onCdp: (method) =>
           method === "Target.getTargets" ? { targetInfos: sampleTargets } : {},
@@ -486,19 +499,21 @@ test("#854 extension targets are filtered from Target.getTargets and blocked acr
       const page = task.page("p1");
       assert.deepEqual((await task.cdp("Target.getTargets")).targetInfos, [
         sampleTargets[0],
+        sampleTargets[1],
       ]);
       assert.equal(
         (await task.cdp("Target.getTargets", {}, { allowProfileWide: true }))
           .targetInfos.length,
-        3,
+        4,
       );
       assert.deepEqual((await page.cdp("Target.getTargets")).targetInfos, [
         sampleTargets[0],
+        sampleTargets[1],
       ]);
       assert.equal(
         (await page.cdp("Target.getTargets", {}, { allowProfileWide: true }))
           .targetInfos.length,
-        3,
+        4,
       );
     },
     {
