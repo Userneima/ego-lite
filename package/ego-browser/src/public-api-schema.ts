@@ -79,6 +79,12 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       "List Agent-owned and user-owned spaces available to reuse or claim.",
   },
   {
+    name: "inspectTaskSpaces",
+    signature: "await inspectTaskSpaces()",
+    summary:
+      "List task spaces enriched read-only with local ledger lifecycle metadata (createdAt, lastActivityAt, idleMs, spaceName, source, page counts, locked).",
+  },
+  {
     name: "createTaskSpace",
     signature: "await createTaskSpace(name, { profileId? })",
     summary:
@@ -196,9 +202,16 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "TaskSpace.cdp",
-    signature: "await task.cdp(method, params?, { timeout? })",
+    signature:
+      "await task.cdp(method, params?, { timeout?, allowProfileWide? })",
     summary: "Send a Target or Browser domain CDP command.",
-    options: { timeout },
+    options: {
+      timeout,
+      allowProfileWide: option(
+        "boolean",
+        "Explicitly allow profile-wide cookie, cache, or credential CDP commands after user approval.",
+      ),
+    },
   },
   {
     name: "Page.label",
@@ -278,8 +291,9 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   {
     name: "Page.screenshot",
     signature:
-      "await page.screenshot({ path?, fullPage?, clip?, scale?, raw? })",
-    summary: "Capture this Page to a PNG file.",
+      "await page.screenshot({ path?, fullPage?, clip?, scale?, raw?, timeout? })",
+    summary:
+      "Capture this Page to a PNG file. Explicit { timeout } sets a read-only budget covering session setup, activation, and capture without stopping pending navigations.",
     options: {
       path: option(
         "string",
@@ -293,6 +307,10 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
         ["css"],
       ),
       raw: option("boolean", "Bypass device-pixel-ratio correction."),
+      timeout: option(
+        "positiveMilliseconds",
+        "Read-only budget in milliseconds covering session setup, tab activation, and capture without stopping pending navigations; on timeout, a brief bounded read-only probe may run to report page status.",
+      ),
     },
   },
   {
@@ -386,9 +404,10 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.evaluate",
-    signature: "await page.evaluate(fnOrString, argument?)",
+    signature: "await page.evaluate(fnOrString, argument?, { timeout? })",
     summary:
-      "Run JavaScript in this Page; callbacks receive JSON data but cannot capture Node.js variables. Safety-timeout errors report executionStopped, pageResponsive, and mayHaveLateEffects.",
+      "Run JavaScript in this Page; callbacks receive JSON data but cannot capture Node.js variables. Pass undefined before { timeout } when there is no argument. Safety-timeout errors report executionStopped, pageResponsive, and mayHaveLateEffects.",
+    options: { timeout },
   },
   {
     name: "Page.waitForFunction",
@@ -449,9 +468,16 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   },
   {
     name: "Page.cdp",
-    signature: "await page.cdp(method, params?, { timeout? })",
+    signature:
+      "await page.cdp(method, params?, { timeout?, allowProfileWide? })",
     summary: "Send a CDP command through this Page's target session.",
-    options: { timeout },
+    options: {
+      timeout,
+      allowProfileWide: option(
+        "boolean",
+        "Explicitly allow profile-wide cookie, cache, or credential CDP commands after user approval.",
+      ),
+    },
   },
   {
     name: "Page.waitForSelector",

@@ -12,6 +12,7 @@ import {
   handOffTaskSpace,
   newTaskSpace,
   helperContext,
+  inspectTaskSpaces,
   listTaskSpaces,
   profiles,
   taskSpace,
@@ -1731,6 +1732,122 @@ test("useTaskSpace rejects user-owned and finished spaces without claiming them"
           return true;
         },
       );
+    },
+  );
+});
+
+test("inspectTaskSpaces merges read-only ledger metadata without mutating listTaskSpaces", async () => {
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [
+            { id: 0, name: "user-desk", ownership: "user", createdBy: "user" },
+            {
+              id: 12,
+              name: "audit-run",
+              ownership: "agent",
+              createdBy: "agent",
+            },
+          ],
+        };
+      },
+    },
+    async () => {
+      const base = await listTaskSpaces();
+      assert.equal("ledger" in base[0], false);
+      assert.equal("ledger" in base[1], false);
+
+      const inspected = await inspectTaskSpaces({
+        now: () => Date.parse("2026-12-14T10:10:00.000Z"),
+        async listSummaries() {
+          return new Map([
+            [
+              12,
+              {
+                spaceId: 12,
+                createdAt: "2026-12-14T10:00:00.000Z",
+                lastActivityAt: "2026-12-14T10:05:00.000Z",
+                spaceName: "audit-run",
+                source: "t3-code",
+                managedPageCount: 2,
+                agentPageCount: 1,
+                userControlPending: false,
+              },
+            ],
+            [
+              13,
+              {
+                spaceId: 13,
+                managedPageCount: null,
+                agentPageCount: null,
+                userControlPending: null,
+                locked: true,
+              },
+            ],
+          ]);
+        },
+      });
+      assert.equal(inspected[0].ledger, null);
+      assert.deepEqual(inspected[1].ledger, {
+        createdAt: "2026-12-14T10:00:00.000Z",
+        lastActivityAt: "2026-12-14T10:05:00.000Z",
+        idleMs: 300_000,
+        spaceName: "audit-run",
+        source: "t3-code",
+        managedPageCount: 2,
+        agentPageCount: 1,
+        userControlPending: false,
+      });
+    },
+  );
+});
+
+test("inspectTaskSpaces surfaces locked: true without inventing counts", async () => {
+  await withEgo(
+    {
+      async listTaskSpaces() {
+        return {
+          taskSpaces: [
+            {
+              id: 13,
+              name: "busy-space",
+              ownership: "agent",
+              createdBy: "agent",
+            },
+          ],
+        };
+      },
+    },
+    async () => {
+      const inspected = await inspectTaskSpaces({
+        now: () => Date.parse("2026-12-14T10:10:00.000Z"),
+        async listSummaries() {
+          return new Map([
+            [
+              13,
+              {
+                spaceId: 13,
+                managedPageCount: null,
+                agentPageCount: null,
+                userControlPending: null,
+                locked: true,
+              },
+            ],
+          ]);
+        },
+      });
+      assert.deepEqual(inspected[0].ledger, {
+        createdAt: null,
+        lastActivityAt: null,
+        idleMs: null,
+        spaceName: null,
+        source: null,
+        managedPageCount: null,
+        agentPageCount: null,
+        userControlPending: null,
+        locked: true,
+      });
     },
   );
 });

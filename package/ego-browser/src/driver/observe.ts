@@ -8,6 +8,7 @@ import { cdp, runtimeValue } from "../cdp-eval.js";
 import {
   browserEgo,
   browserSnapshotRefsToRefMap,
+  CdpRequestTimeoutError,
   drainBrowserEvents,
   ensureSession,
   isBrowserRuntime,
@@ -49,6 +50,7 @@ export type CaptureScreenshotOptions = {
   raw?: boolean;
   clip?: ScreenshotClip;
   scale?: ScreenshotScale;
+  timeout?: number;
 };
 
 export async function drainEvents() {
@@ -153,6 +155,21 @@ export async function captureScreenshotForSession(
   assertScreenshotScale(options.scale);
   const outputPath = path ?? defaultScreenshotPath();
   const full = options.full ?? false;
+  const timeoutMs = options.timeout;
+  const deadline =
+    timeoutMs !== undefined ? state.now() + timeoutMs : undefined;
+  const remainingTimeout = () => {
+    if (deadline === undefined) return undefined;
+    const remaining = deadline - state.now();
+    if (remaining <= 0) {
+      throw new CdpRequestTimeoutError(
+        "Page.captureScreenshot",
+        timeoutMs!,
+        sessionId,
+      );
+    }
+    return remaining;
+  };
   // CSS-pixel sizing is the default and the only declarative scale mode. Keep
   // the legacy raw flag as an internal compatibility escape hatch.
   const scale = options.scale ?? "css";
@@ -177,6 +194,7 @@ export async function captureScreenshotForSession(
               returnByValue: true,
             },
             sessionId,
+            remainingTimeout(),
           ),
           dprExpression,
         ),
@@ -195,6 +213,7 @@ export async function captureScreenshotForSession(
             returnByValue: true,
           },
           sessionId,
+          remainingTimeout(),
         ),
         infoExpression,
       );
@@ -211,7 +230,12 @@ export async function captureScreenshotForSession(
       };
     }
   }
-  const result = await cdp("Page.captureScreenshot", params, sessionId);
+  const result = await cdp(
+    "Page.captureScreenshot",
+    params,
+    sessionId,
+    remainingTimeout(),
+  );
   await mkdir(dirname(outputPath), { recursive: true });
   await state.writeFile(outputPath, Buffer.from(result.data, "base64"));
   return outputPath;

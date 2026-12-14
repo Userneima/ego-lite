@@ -31,9 +31,25 @@ export type ManagedPage = PageLedgerEntry & {
   label: string;
 };
 
+export type TaskSpaceLedgerSummary = {
+  spaceId: number;
+  createdAt?: string;
+  lastActivityAt?: string;
+  spaceName?: string;
+  source?: string;
+  managedPageCount: number | null;
+  agentPageCount: number | null;
+  userControlPending: boolean | null;
+  locked?: true;
+};
+
 export type PageLedger = {
   browserInstanceId?: string;
   spaceId: number;
+  createdAt?: string;
+  lastActivityAt?: string;
+  spaceName?: string;
+  source?: string;
   nextLabel: number;
   usedLabels: string[];
   releasedLabels: string[];
@@ -104,6 +120,8 @@ class LedgerLockedError extends Error {
   }
 }
 
+class SkipActivityTouchError extends Error {}
+
 type LedgerFile = { seq: number; path: string };
 
 /** Stable across Agent rounds and Node-service restarts in one ego lite run. */
@@ -115,6 +133,11 @@ type AddPageOptions = {
   openedBy?: PageOrigin;
 };
 
+type InitializeCreatedSpaceMetadata = {
+  spaceName?: string;
+  source?: string;
+};
+
 type ReconcileOptions = {
   /**
    * The agent controls the space: every live tab that is not an SDK anchor
@@ -122,6 +145,8 @@ type ReconcileOptions = {
    */
   assignLabels?: boolean;
   afterUserControl?: boolean;
+  /** Optional display name recorded on the space ledger when available. */
+  spaceName?: string;
   /**
    * Live tabs still showing a blank document. At a user-control boundary an
    * SDK anchor outside this set was navigated by the user and becomes an
@@ -134,6 +159,12 @@ type ReconcileOptions = {
    * the write, so a late result never replaces newer ledger state.
    */
   signal?: AbortSignal;
+  /**
+   * Also refresh `lastActivityAt` when the existing ledger is initialized and
+   * older than `activityMinIntervalMs`, even if tab labels did not change.
+   */
+  touchActivity?: boolean;
+  activityMinIntervalMs?: number;
 };
 
 /**
@@ -190,12 +221,20 @@ export class PageLedgerStore {
   async initializeCreatedSpace(
     spaceId: number,
     targetId: string,
+    metadata: InitializeCreatedSpaceMetadata = {},
   ): Promise<ManagedPage> {
     assertSpaceId(spaceId);
     assertTargetId(targetId);
     const browserInstanceId = await this.#currentBrowserInstanceId();
     await this.#cleanupExpiredLedgers(browserInstanceId);
     const ledger = emptyLedger(spaceId, browserInstanceId);
+    const nowIso = new Date(this.#now()).toISOString();
+    ledger.createdAt = nowIso;
+    ledger.lastActivityAt = nowIso;
+    ledger.source = metadata.source?.trim() || detectCallerSource();
+    if (metadata.spaceName?.trim()) {
+      ledger.spaceName = metadata.spaceName.trim();
+    }
     const label = nextAutomaticLabel(ledger, new Set());
     const entry: PageLedgerEntry = {
       targetId,
@@ -207,6 +246,177 @@ export class PageLedgerStore {
     ledger.pages[label] = entry;
     await this.#writeLatest(spaceId, ledger);
     return { label, ...entry };
+  }
+
+  /**
+   * Read-only scan of all valid space ledgers belonging to the current
+   * browser instance. Never writes, migrates, or deletes ledger files.
+   */
+  async listSummaries(): Promise<Map<number, TaskSpaceLedgerSummary>> {
+    const browserInstanceId = await this.#currentBrowserInstanceId();
+    let names: string[];
+    try {
+      names = await readdir(this.rootDir);
+    } catch (error) {
+      if ((error as { code?: string })?.code === "ENOENT") {
+        return new Map();
+      }
+      throw error;
+    }
+
+    const suffix = scopeSuffix(browserInstanceId);
+    const scopedPattern = new RegExp(
+      `^space-(\\d+)${suffix}(?:\\.(\\d+))?\\.json$`,
+    );
+    const legacyPattern = /^space-(\d+)\.json$/;
+    const bySpace = new Map<
+      number,
+      Array<{ scoped: boolean; seq: number; path: string }>
+    >();
+
+    for (const name of names) {
+      let spaceId: number | undefined;
+      let scoped = false;
+      let seq = 0;
+      const scopedMatch = scopedPattern.exec(name);
+      if (scopedMatch) {
+        spaceId = Number(scopedMatch[1]);
+        scoped = true;
+        seq = scopedMatch[2] ? Number(scopedMatch[2]) : 0;
+      } else if (browserInstanceId !== undefined) {
+        const legacyMatch = legacyPattern.exec(name);
+        if (legacyMatch) {
+          spaceId = Number(legacyMatch[1]);
+          scoped = false;
+          seq = 0;
+        }
+      }
+      if (spaceId === undefined || !Number.isInteger(spaceId)) continue;
+      let entries = bySpace.get(spaceId);
+      if (!entries) {
+        entries = [];
+        bySpace.set(spaceId, entries);
+      }
+      entries.push({ scoped, seq, path: join(this.rootDir, name) });
+    }
+
+    const summaries = new Map<number, TaskSpaceLedgerSummary>();
+    for (const [spaceId, files] of bySpace) {
+      files.sort(
+        (a, b) => Number(b.scoped) - Number(a.scoped) || b.seq - a.seq,
+      );
+      for (const file of files) {
+        let stored: unknown;
+        try {
+          stored = await this.#readLedgerJsonWithLockRetry(file.path);
+        } catch (error) {
+          if (error instanceof LedgerLockedError) {
+            summaries.set(spaceId, {
+              spaceId,
+              managedPageCount: null,
+              agentPageCount: null,
+              userControlPending: null,
+              locked: true,
+            });
+            break;
+          }
+          throw error;
+        }
+        if (stored === undefined) continue;
+        let ledger: PageLedger | undefined;
+        try {
+          ledger = ownedLedger(stored, spaceId, file.path, browserInstanceId);
+        } catch {
+          continue;
+        }
+        if (!ledger) continue;
+        const pageEntries = Object.values(ledger.pages);
+        summaries.set(spaceId, {
+          spaceId: ledger.spaceId,
+          ...(ledger.createdAt ? { createdAt: ledger.createdAt } : {}),
+          ...(ledger.lastActivityAt
+            ? { lastActivityAt: ledger.lastActivityAt }
+            : {}),
+          ...(ledger.spaceName ? { spaceName: ledger.spaceName } : {}),
+          ...(ledger.source ? { source: ledger.source } : {}),
+          managedPageCount: pageEntries.length,
+          agentPageCount: pageEntries.filter(
+            (page) => page.openedBy === "agent",
+          ).length,
+          userControlPending: ledger.userControlPending,
+        });
+        break;
+      }
+    }
+    return summaries;
+  }
+
+  /**
+   * Refresh `lastActivityAt` (and optional `spaceName`) for an initialized
+   * ledger without modifying Pages, throttled by `minIntervalMs` so steady-state
+   * evaluations/actions still advance idle tracking without redundant writes.
+   */
+  async touchActivity(
+    spaceId: number,
+    options: {
+      spaceName?: string;
+      minIntervalMs?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<boolean> {
+    assertSpaceId(spaceId);
+    options.signal?.throwIfAborted();
+    const { ledger } = await this.#load(spaceId);
+    if (!ledger.initialized) return false;
+    const normalizedSpaceName =
+      typeof options.spaceName === "string" &&
+      options.spaceName.trim().length > 0
+        ? options.spaceName.trim()
+        : undefined;
+    const nowMs = this.#now();
+    const minIntervalMs = options.minIntervalMs ?? 0;
+    const lastMs = ledger.lastActivityAt
+      ? Date.parse(ledger.lastActivityAt)
+      : Number.NaN;
+    const needsNameUpdate =
+      normalizedSpaceName !== undefined &&
+      ledger.spaceName !== normalizedSpaceName;
+    if (
+      Number.isFinite(lastMs) &&
+      nowMs - lastMs < minIntervalMs &&
+      !needsNameUpdate
+    ) {
+      return false;
+    }
+    try {
+      await this.#update(
+        spaceId,
+        (current) => {
+          if (!current.initialized) throw new SkipActivityTouchError();
+          const currentLastMs = current.lastActivityAt
+            ? Date.parse(current.lastActivityAt)
+            : Number.NaN;
+          const currentNeedsName =
+            normalizedSpaceName !== undefined &&
+            current.spaceName !== normalizedSpaceName;
+          if (
+            Number.isFinite(currentLastMs) &&
+            this.#now() - currentLastMs < minIntervalMs &&
+            !currentNeedsName
+          ) {
+            throw new SkipActivityTouchError();
+          }
+          if (normalizedSpaceName !== undefined) {
+            current.spaceName = normalizedSpaceName;
+          }
+        },
+        options.signal,
+      );
+      return true;
+    } catch (error) {
+      if (error instanceof SkipActivityTouchError) return false;
+      throw error;
+    }
   }
 
   /**
@@ -374,19 +584,62 @@ export class PageLedgerStore {
     const usedAnchors = (ledger: PageLedger) =>
       blank && atUserBoundary(ledger) ? blank : undefined;
     const unlabeled = unlabeledTargets(current, live, usedAnchors(current));
+    const normalizedSpaceName =
+      typeof options.spaceName === "string" &&
+      options.spaceName.trim().length > 0
+        ? options.spaceName.trim()
+        : undefined;
+    const needsSpaceName =
+      normalizedSpaceName !== undefined &&
+      current.spaceName !== normalizedSpaceName &&
+      (current.initialized ||
+        options.assignLabels === true ||
+        hasMissingPage ||
+        hasMissingUnmanaged);
     const needsLabels =
       options.assignLabels === true &&
       (unlabeled.length > 0 ||
         !current.initialized ||
         current.userControlPending ||
         current.retainedTargets.length > 0);
+    const activityMinIntervalMs = options.activityMinIntervalMs ?? 1_000;
+    const lastActivityMs = current.lastActivityAt
+      ? Date.parse(current.lastActivityAt)
+      : Number.NaN;
+    const needsActivityTouch =
+      options.touchActivity === true &&
+      current.initialized &&
+      (!Number.isFinite(lastActivityMs) ||
+        this.#now() - lastActivityMs >= activityMinIntervalMs);
     if (!hasMissingPage && !hasMissingUnmanaged && !needsLabels) {
-      return current;
+      if (!needsSpaceName && !needsActivityTouch) {
+        return current;
+      }
+      try {
+        // Metadata-only updates reload the latest ledger without applying an
+        // older tab-list snapshot over concurrently added Pages.
+        return await this.#update(
+          spaceId,
+          (ledger) => {
+            if (!ledger.initialized) throw new SkipActivityTouchError();
+            if (normalizedSpaceName !== undefined) {
+              ledger.spaceName = normalizedSpaceName;
+            }
+          },
+          options.signal,
+        );
+      } catch (error) {
+        if (error instanceof SkipActivityTouchError) return current;
+        throw error;
+      }
     }
 
     return this.#update(
       spaceId,
       (ledger) => {
+        if (normalizedSpaceName !== undefined) {
+          ledger.spaceName = normalizedSpaceName;
+        }
         for (const [label, page] of Object.entries(ledger.pages)) {
           if (!live.has(page.targetId)) delete ledger.pages[label];
         }
@@ -559,6 +812,12 @@ export class PageLedgerStore {
     files: LedgerFile[],
   ): Promise<LedgerFile[]> {
     await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
+    const nowIso = new Date(this.#now()).toISOString();
+    // For legacy ledgers created before lifecycle metadata existed, createdAt
+    // marks the first write recorded after upgrade rather than true historic creation.
+    ledger.createdAt ??= nowIso;
+    ledger.lastActivityAt = nowIso;
+    ledger.source ??= detectCallerSource();
     const seq = (files[0]?.seq ?? 0) + 1;
     const path = `${this.#base(spaceId, await this.#currentBrowserInstanceId())}.${seq}.json`;
     try {
@@ -695,6 +954,24 @@ export class PageLedgerStore {
       return JSON.parse(raw);
     } catch {
       return undefined;
+    }
+  }
+
+  async #readLedgerJsonWithLockRetry(path: string): Promise<unknown> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.#readLedgerJson(path);
+      } catch (error) {
+        if (
+          !(error instanceof LedgerLockedError) ||
+          attempt >= LOCKED_READ_ATTEMPTS
+        ) {
+          throw error;
+        }
+        await this.#sleep(
+          Math.min(LOCKED_READ_BASE_MS * 2 ** attempt, LOCKED_READ_MAX_MS),
+        );
+      }
     }
   }
 
@@ -898,11 +1175,35 @@ function validateLedger(
       normalizePageOrigin(openedBy),
     ]),
   );
+  for (const key of [
+    "createdAt",
+    "lastActivityAt",
+    "spaceName",
+    "source",
+  ] as const) {
+    const raw = stored[key];
+    if (raw !== undefined && typeof raw !== "string") {
+      throw new Error(`invalid page ledger ${path}: invalid ${key}`);
+    }
+  }
   return {
     ...(stored.browserInstanceId
       ? { browserInstanceId: stored.browserInstanceId }
       : {}),
     spaceId: stored.spaceId,
+    ...(typeof stored.createdAt === "string" && stored.createdAt.length > 0
+      ? { createdAt: stored.createdAt }
+      : {}),
+    ...(typeof stored.lastActivityAt === "string" &&
+    stored.lastActivityAt.length > 0
+      ? { lastActivityAt: stored.lastActivityAt }
+      : {}),
+    ...(typeof stored.spaceName === "string" && stored.spaceName.length > 0
+      ? { spaceName: stored.spaceName }
+      : {}),
+    ...(typeof stored.source === "string" && stored.source.length > 0
+      ? { source: stored.source }
+      : {}),
     nextLabel: stored.nextLabel,
     usedLabels: [...stored.usedLabels],
     releasedLabels: [...releasedLabels],
@@ -921,6 +1222,19 @@ function normalizePageOrigin(value: unknown): PageOrigin {
 
 function cloneLedger(ledger: PageLedger): PageLedger {
   return structuredClone(ledger);
+}
+
+/**
+ * Best-effort caller source derived from environment variables visible to the
+ * SDK process (`EGO_BROWSER_CALLER` or `T3CODE_THREAD_ID`). Note that `ego-browser
+ * nodejs` scripts launched directly by the host do not automatically forward
+ * interactive shell env vars, so such calls default to `"ego-browser"`.
+ */
+export function detectCallerSource(): string {
+  const explicit = process.env.EGO_BROWSER_CALLER?.trim();
+  if (explicit) return explicit;
+  if (process.env.T3CODE_THREAD_ID) return "t3-code";
+  return "ego-browser";
 }
 
 function assertSpaceId(spaceId: number): void {

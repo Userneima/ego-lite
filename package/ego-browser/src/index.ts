@@ -20,6 +20,10 @@ import { installStaleEgoBrowserGuard } from "./skill-migration.js";
 import { emitUpdateNotice } from "./update-notice.js";
 import { installPageContextGuard } from "./page-context-guard.js";
 import { disposeDownloadArtifacts } from "./driver/downloads.js";
+import {
+  installGuardedSendAlias,
+  wrapRawSendCDPMessage,
+} from "./cdp-safety-guard.js";
 
 type HelperFunction = (...args: unknown[]) => unknown;
 type EgoRuntime = Record<string, unknown> & {
@@ -122,6 +126,7 @@ export function installEgoSdk(
     target.ego.helpers = installed;
     if (!(target.ego as Record<symbol, unknown>)[EGO_WRAPPED]) {
       const taskSelection: { spaceId?: unknown } = {};
+      wrapRawSendCDPMessage(target.ego);
       wrapCreateTab(target.ego);
       wrapUseTaskSpace(target.ego, taskSelection);
       wrapInvalidating(
@@ -248,6 +253,7 @@ function exposeEgoMethods(target: InstallTarget, ego: EgoRuntime) {
     "createTaskSpace",
     "claimTaskSpace",
     "closeTaskSpace",
+    "sendCDPMessage",
   ]);
   for (const key of Object.keys(ego)) {
     if (skip.has(key)) continue;
@@ -261,5 +267,8 @@ function exposeEgoMethods(target: InstallTarget, ego: EgoRuntime) {
       configurable: true,
       enumerable: false,
     });
+  }
+  if (typeof ego.sendCDPMessage === "function") {
+    installGuardedSendAlias(target, ego);
   }
 }

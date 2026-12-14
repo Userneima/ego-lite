@@ -20,9 +20,11 @@ import {
   captureTaskSpaceUserBoundary,
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
+  listDefaultLedgerSummaries,
   touchTaskSpaceForRound,
   rollbackCreatedTaskSpace,
 } from "./page-model.js";
+import type { TaskSpaceLedgerSummary } from "./page-ledger.js";
 
 export { NAME } from "./state.js";
 export { cdp, js } from "./cdp-eval.js";
@@ -84,6 +86,47 @@ export async function listTaskSpaces() {
   return normalizeTaskSpaces(
     await invokeEgo("listTaskSpaces", () => ego.listTaskSpaces()),
   );
+}
+
+/**
+ * List task spaces enriched read-only with local ledger lifecycle metadata
+ * (createdAt, lastActivityAt, idleMs, spaceName, source, managedPageCount, agentPageCount, userControlPending, locked).
+ * @returns {Promise<Array<Record<string, any>>>}
+ */
+export async function inspectTaskSpaces(options?: {
+  listSummaries?: () => Promise<Map<number, TaskSpaceLedgerSummary>>;
+  now?: () => number;
+}) {
+  const spaces = await listTaskSpaces();
+  const summaries = await (
+    options?.listSummaries ?? listDefaultLedgerSummaries
+  )();
+  const nowMs = (options?.now ?? (() => state.now()))();
+  return spaces.map((space) => {
+    const summary = summaries.get(space.id);
+    const lastMs =
+      summary?.lastActivityAt !== undefined
+        ? Date.parse(summary.lastActivityAt)
+        : Number.NaN;
+    return {
+      ...space,
+      ledger: summary
+        ? {
+            createdAt: summary.createdAt ?? null,
+            lastActivityAt: summary.lastActivityAt ?? null,
+            idleMs: Number.isFinite(lastMs)
+              ? Math.max(0, nowMs - lastMs)
+              : null,
+            spaceName: summary.spaceName ?? null,
+            source: summary.source ?? null,
+            managedPageCount: summary.managedPageCount,
+            agentPageCount: summary.agentPageCount,
+            userControlPending: summary.userControlPending,
+            ...(summary.locked ? { locked: true } : {}),
+          }
+        : null,
+    };
+  });
 }
 
 /**
@@ -775,6 +818,7 @@ export function helperContext(
     browserFetch,
     profiles,
     listTaskSpaces,
+    inspectTaskSpaces,
     switchTaskSpace,
     newTaskSpace,
     createTaskSpace,

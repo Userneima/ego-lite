@@ -1,27 +1,74 @@
 import { parse } from "acorn";
 
 import { browserCdp } from "./browser-runtime.js";
+import { assertCdpAllowed, type CdpSafetyOptions } from "./cdp-safety-guard.js";
 import { state } from "./state.js";
 
 let hasWarnedAboutFunctionJs = false;
+
+export type CdpCallOptions = number | (CdpSafetyOptions & { timeout?: number });
 
 /**
  * Send a raw Chrome DevTools Protocol command.
  * @param {string} method CDP method name, for example Runtime.evaluate.
  * @param {object} [params] CDP command parameters. A sessionId here is rejected, except on the commands that define it: Target.detachFromTarget, Target.sendMessageToTarget and Page.screencastFrameAck.
  * @param {string} [sessionId] Optional attached target session id. Defaults to the current page session.
+ * @param {number | { timeout?: number; allowProfileWide?: boolean }} [options] Optional timeout in ms or safety/timeout options.
  * @returns {Promise<object>} CDP result object.
  */
-export async function cdp(method, params: any = {}, sessionId = undefined) {
+export async function cdp(
+  method,
+  params: any = {},
+  sessionId = undefined,
+  options: CdpCallOptions = undefined,
+) {
   assertNoSessionIdInParams(
     "cdp",
     method,
     params,
     "Pass it as the third argument: cdp(method, params, sessionId).",
   );
+  const normalizedOptions =
+    typeof options === "number"
+      ? { timeout: options }
+      : options && typeof options === "object"
+        ? options
+        : {};
+  const safetyOptions: CdpSafetyOptions = {
+    allowProfileWide: normalizedOptions.allowProfileWide,
+  };
   const result = state.cdpOverride
-    ? await state.cdpOverride(method, params, sessionId)
-    : (await browserCdp(method, params, sessionId)).result || {};
+    ? await (async () => {
+        const browserLevel =
+          method.startsWith("Target.") || method.startsWith("Browser.");
+        assertCdpAllowed(
+          method,
+          params,
+          sessionId !== undefined
+            ? sessionId
+            : browserLevel
+              ? undefined
+              : "__default_page_session__",
+          safetyOptions,
+        );
+        return normalizedOptions.timeout !== undefined
+          ? state.cdpOverride(
+              method,
+              params,
+              sessionId,
+              normalizedOptions.timeout,
+            )
+          : state.cdpOverride(method, params, sessionId);
+      })()
+    : (
+        await browserCdp(
+          method,
+          params,
+          sessionId,
+          normalizedOptions.timeout,
+          safetyOptions,
+        )
+      ).result || {};
   if (
     !sessionId &&
     (method === "Network.enable" || method === "Network.disable")

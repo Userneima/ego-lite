@@ -6,6 +6,10 @@ import {
 import { parse } from "acorn";
 
 import { formatCliLogValue } from "./format.js";
+import {
+  installGuardedSendAlias,
+  wrapRawSendCDPMessage,
+} from "./cdp-safety-guard.js";
 import * as helpers from "./helpers.js";
 import { addPageContextHint } from "./page-context-guard.js";
 import {
@@ -88,6 +92,17 @@ export async function runMain(options: RunMainOptions = {}) {
 
 async function execute(code: string, stdout: WritableLike) {
   resetSink();
+  const root = globalThis as Record<string, unknown>;
+  if (root.ego && typeof root.ego === "object") {
+    const egoRuntime = root.ego as Record<string, unknown>;
+    wrapRawSendCDPMessage(egoRuntime);
+    if (
+      "sendCDPMessage" in root &&
+      typeof egoRuntime.sendCDPMessage === "function"
+    ) {
+      installGuardedSendAlias(root, egoRuntime);
+    }
+  }
   const context = await executionContext();
   // Helpers remain globally visible for loaded agent modules, but console is a
   // lexical round parameter so the CLI never replaces Node's process console.

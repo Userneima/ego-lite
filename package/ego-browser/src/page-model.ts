@@ -9,6 +9,7 @@ import {
   ensureSession,
   ensureFrameSessions,
   responseTimeoutMs,
+  CdpRequestTimeoutError,
   invalidateSession,
   isCdpRequestTimeoutError,
   isPageUnresponsiveError,
@@ -28,6 +29,7 @@ import {
   type FileChooserOpenedEvent,
 } from "./browser-runtime.js";
 import { assertNoSessionIdInParams, runtimeValue } from "./cdp-eval.js";
+import { assertCdpAllowed, type CdpSafetyOptions } from "./cdp-safety-guard.js";
 import { withTemporaryClipboardText } from "./clipboard.js";
 import {
   captureScreenshotForSession,
@@ -106,6 +108,7 @@ import {
   type ManagedPage,
   type PageLedger,
   type PageOrigin,
+  type TaskSpaceLedgerSummary,
 } from "./page-ledger.js";
 import {
   PageRefRegistry,
@@ -362,8 +365,13 @@ type PageScreenshotOptions = Omit<CaptureScreenshotOptions, "full"> & {
   fullPage?: boolean;
 };
 
+type PageEvaluateOptions = {
+  timeout?: number;
+};
+
 type CdpOptions = {
   timeout?: number;
+  allowProfileWide?: boolean;
 };
 
 type PagePressOptions = PageKeyboardPressOptions & {
@@ -474,6 +482,7 @@ type LedgerPort = {
   initializeCreatedSpace(
     spaceId: number,
     targetId: string,
+    metadata?: { spaceName?: string; source?: string },
   ): Promise<ManagedPage>;
   addPage(
     spaceId: number,
@@ -500,10 +509,14 @@ type LedgerPort = {
     options?: {
       assignLabels?: boolean;
       afterUserControl?: boolean;
+      spaceName?: string;
       blankTargetIds?: Iterable<string>;
       signal?: AbortSignal;
+      touchActivity?: boolean;
+      activityMinIntervalMs?: number;
     },
   ): Promise<PageLedger>;
+  touchActivity?: PageLedgerStore["touchActivity"];
 };
 
 type RuntimeTab = {
@@ -534,6 +547,7 @@ type PageModelServices = {
     params?: Record<string, unknown>,
     sessionId?: string,
     timeoutMs?: number,
+    safetyOptions?: CdpSafetyOptions,
   ): Promise<any>;
   showAgentMousePosition(x: number, y: number): Promise<void>;
   showAgentTaskState(state: string): Promise<void>;
@@ -615,6 +629,7 @@ export type PageActionReceipt = {
 export class PageEvaluationTimeoutError extends Error {
   readonly code = "EGO_PAGE_EVALUATION_TIMED_OUT";
   readonly timeoutMs: number;
+  readonly executionTimeoutMs?: number;
   readonly executionStopped: boolean;
   readonly mayHaveLateEffects: boolean;
   readonly pageResponsive: boolean;
@@ -630,11 +645,13 @@ export class PageEvaluationTimeoutError extends Error {
     message: string,
     {
       timeoutMs,
+      executionTimeoutMs,
       executionStopped,
       mayHaveLateEffects,
       pageResponsive,
     }: {
       timeoutMs: number;
+      executionTimeoutMs?: number;
       executionStopped: boolean;
       mayHaveLateEffects: boolean;
       pageResponsive: boolean;
@@ -643,6 +660,9 @@ export class PageEvaluationTimeoutError extends Error {
     super(message);
     this.name = "PageEvaluationTimeoutError";
     this.timeoutMs = timeoutMs;
+    if (executionTimeoutMs !== undefined) {
+      this.executionTimeoutMs = executionTimeoutMs;
+    }
     this.executionStopped = executionStopped;
     this.mayHaveLateEffects = mayHaveLateEffects;
     this.pageResponsive = pageResponsive;
@@ -700,6 +720,7 @@ const CONTROL_POLL_INTERVAL_MS = 20_000;
 // asks Chromium to stop the script one second earlier, so a long synchronous
 // callback is reported as stopped rather than as an unanswered command.
 const PAGE_EVALUATE_EXECUTION_MARGIN_MS = 1_000;
+const PAGE_EVALUATE_TRANSPORT_GRACE_MS = 1_000;
 function pageEvaluateTransportTimeoutMs(): number {
   return responseTimeoutMs();
 }
@@ -1001,8 +1022,14 @@ const baseDefaultServices: Omit<PageModelServices, "ledger" | "pageBudget"> = {
     }
     await invokeEgo("task.close", () => ego.closeTaskSpace());
   },
-  async cdp(method, params = {}, sessionId, timeoutMs) {
-    const response = await browserCdp(method, params, sessionId, timeoutMs);
+  async cdp(method, params = {}, sessionId, timeoutMs, safetyOptions) {
+    const response = await browserCdp(
+      method,
+      params,
+      sessionId,
+      timeoutMs,
+      safetyOptions,
+    );
     return response?.result || {};
   },
   async showAgentMousePosition(x, y) {
@@ -1085,6 +1112,16 @@ export function createTaskSpaceHandle(
     throw new TypeError("pageBudget must be a positive integer");
   }
   return new TaskSpace(descriptor, services);
+}
+
+/** Read-only scan of local space lifecycle metadata for the running browser instance. */
+export async function listDefaultLedgerSummaries(): Promise<
+  Map<number, TaskSpaceLedgerSummary>
+> {
+  defaultLedger ||= new PageLedgerStore({
+    browserInstanceId: runtimeInstanceId,
+  });
+  return defaultLedger.listSummaries();
 }
 
 /**
@@ -1241,6 +1278,7 @@ class TaskSpace {
       const page = await this.#services.ledger.initializeCreatedSpace(
         this.id,
         targetId,
+        { spaceName: this.name },
       );
       this.#services.setPreferredTarget(page.targetId);
     });
@@ -1632,6 +1670,9 @@ class TaskSpace {
     options: CdpOptions = {},
   ): Promise<any> {
     assertCdpCall("TaskSpace.cdp", method, params, options);
+    assertCdpAllowed(method, params, undefined, {
+      allowProfileWide: options.allowProfileWide,
+    });
     this[touchRoundToken]();
     if (!method.startsWith("Target.") && !method.startsWith("Browser.")) {
       throw new TypeError(
@@ -1639,7 +1680,11 @@ class TaskSpace {
       );
     }
     return this.#sharedSpace(() =>
-      this.#services.cdp(method, params, undefined, options.timeout),
+      options.allowProfileWide !== undefined
+        ? this.#services.cdp(method, params, undefined, options.timeout, {
+            allowProfileWide: options.allowProfileWide,
+          })
+        : this.#services.cdp(method, params, undefined, options.timeout),
     );
   }
 
@@ -1815,6 +1860,8 @@ class TaskSpace {
       tabs.map((tab) => tab.targetId),
       {
         assignLabels: this.ownership === "agent",
+        touchActivity: this.ownership === "agent",
+        ...(this.name ? { spaceName: this.name } : {}),
         blankTargetIds: blankTabIds(tabs),
         signal,
       },
@@ -2642,9 +2689,15 @@ class Page {
   async evaluate<T = unknown>(
     expression: string | ((argument: any) => T | Promise<T>),
     argument?: unknown,
+    options?: PageEvaluateOptions,
   ): Promise<T> {
-    const hasArgument = arguments.length >= 2;
-    return this.#evaluate(expression, hasArgument, argument, true);
+    if (arguments.length >= 3 && options !== undefined) {
+      validatePublicApiOptions("Page.evaluate", options);
+    }
+    const hasArgument =
+      arguments.length >= 2 &&
+      !(arguments.length >= 3 && argument === undefined);
+    return this.#evaluate(expression, hasArgument, argument, true, options);
   }
 
   /**
@@ -2810,10 +2863,16 @@ class Page {
     options: CdpOptions = {},
   ): Promise<any> {
     assertCdpCall("Page.cdp", method, params, options);
+    assertCdpAllowed(method, params, "page-session", {
+      allowProfileWide: options.allowProfileWide,
+    });
     const page = await this.#resolve();
     return this.#services.gate.withPage(
       page,
       async ({ sessionId }) => {
+        assertCdpAllowed(method, params, sessionId, {
+          allowProfileWide: options.allowProfileWide,
+        });
         // A modal dialog already belongs to the active Page. Re-activating it
         // can hand browser control to the user before CDP gets a chance to close
         // the dialog, so send this one command directly to its existing session.
@@ -2821,12 +2880,20 @@ class Page {
           await this.#activate(page.targetId);
         }
         try {
-          return await this.#services.cdp(
-            method,
-            params,
-            sessionId,
-            options.timeout,
-          );
+          return options.allowProfileWide !== undefined
+            ? await this.#services.cdp(
+                method,
+                params,
+                sessionId,
+                options.timeout,
+                { allowProfileWide: options.allowProfileWide },
+              )
+            : await this.#services.cdp(
+                method,
+                params,
+                sessionId,
+                options.timeout,
+              );
         } finally {
           // Raw CDP can navigate or mutate the document, so existing refs are no
           // longer safe even when the command looked observational.
@@ -2907,16 +2974,80 @@ class Page {
       assertAbsoluteFilePath(path, "page.screenshot path");
     }
     const page = await this.#resolve();
-    return this.#withPage(page, async ({ sessionId }) => {
-      await this.#activate(page.targetId);
-      return this.#services.screenshot(
-        path,
-        fullPage === undefined
-          ? captureOptions
-          : { ...captureOptions, full: fullPage },
-        sessionId,
+    const hasExplicitTimeout = options.timeout !== undefined;
+    const deadline = hasExplicitTimeout
+      ? this.#services.now() + options.timeout!
+      : undefined;
+    try {
+      return await this.#withPage(
+        page,
+        async ({ sessionId }) => {
+          if (hasExplicitTimeout) {
+            const remainingFor = (method: string, sid?: string) => {
+              const remaining = deadline! - this.#services.now();
+              if (remaining <= 0) {
+                throw new CdpRequestTimeoutError(method, options.timeout!, sid);
+              }
+              return remaining;
+            };
+            await this.#activate(
+              page.targetId,
+              remainingFor("Target.activateTarget"),
+            );
+            const captureRemaining = remainingFor(
+              "Page.captureScreenshot",
+              sessionId,
+            );
+            return this.#services.screenshot(
+              path,
+              {
+                ...captureOptions,
+                timeout: captureRemaining,
+                ...(fullPage === undefined ? {} : { full: fullPage }),
+              },
+              sessionId,
+            );
+          }
+          await this.#activate(page.targetId);
+          return this.#services.screenshot(
+            path,
+            fullPage === undefined
+              ? captureOptions
+              : { ...captureOptions, full: fullPage },
+            sessionId,
+          );
+        },
+        hasExplicitTimeout
+          ? { sessionTimeoutMs: options.timeout, stopPendingNavigation: false }
+          : { stopPendingNavigation: true },
       );
-    });
+    } catch (error) {
+      if (isPageUnresponsiveError(error)) {
+        if (error.stopped === true) {
+          error.retryable = true;
+          error.message = `${error.message} Screenshot capture itself did not edit the page, though the stalled pending navigation was stopped; retrying on the current document is safe, or pass an explicit { timeout } to avoid stopping pending navigations.`;
+        } else if (
+          !hasExplicitTimeout &&
+          error.message.includes("still did not answer after Page.stopLoading")
+        ) {
+          // Renderer remained unresponsive even after Page.stopLoading; do not claim retryability.
+        } else {
+          error.mayHaveLateEffects = false;
+          error.retryable = true;
+          if (!error.message.includes("read-only (no side effects)")) {
+            error.message = `${error.message} Screenshot capture is read-only (no side effects) and safe to retry with a larger { timeout } or smaller { clip }.`;
+          }
+        }
+      } else if (
+        isCdpRequestTimeoutError(error) &&
+        error.method === "Target.activateTarget"
+      ) {
+        error.mayHaveLateEffects = false;
+        error.retryable = true;
+        error.message = `${error.message} (tab activation for read-only screenshot timed out after ${error.timeoutMs}ms; no page changes were made and it is safe to retry with a larger { timeout })`;
+      }
+      throw error;
+    }
   }
 
   async click(
@@ -3241,6 +3372,14 @@ class Page {
     this.#targetId = entry.targetId;
     this.#openedBy = entry.openedBy;
     markPageObserved(this.spaceId, entry.targetId);
+    if (this.#task.ownership === "agent") {
+      await this.#services.ledger
+        .touchActivity?.(this.spaceId, {
+          spaceName: this.#task.name,
+          minIntervalMs: 1_000,
+        })
+        .catch(() => {});
+    }
     return { spaceId: this.spaceId, targetId: entry.targetId };
   }
 
@@ -3249,6 +3388,7 @@ class Page {
     hasArgument: boolean,
     argument?: unknown,
     activate = false,
+    options?: PageEvaluateOptions,
   ): Promise<T> {
     const serializedArgument = validateEvaluateInput(
       "page.evaluate",
@@ -3257,6 +3397,12 @@ class Page {
       argument,
     );
     const page = await this.#resolve();
+    const executionTimeoutMs =
+      options?.timeout ?? pageEvaluateExecutionTimeoutMs();
+    const transportTimeoutMs =
+      options?.timeout !== undefined
+        ? options.timeout + PAGE_EVALUATE_TRANSPORT_GRACE_MS
+        : pageEvaluateTransportTimeoutMs();
     return this.#sharedPage(page, async ({ sessionId }) => {
       if (activate) await this.#activate(page.targetId);
       try {
@@ -3266,14 +3412,14 @@ class Page {
           expression,
           hasArgument,
           serializedArgument,
-          pageEvaluateTransportTimeoutMs(),
-          pageEvaluateExecutionTimeoutMs(),
+          transportTimeoutMs,
+          executionTimeoutMs,
         );
       } catch (error) {
         if (isEvaluationExecutionDeadlineError(error)) {
           throw evaluationExecutionDeadlineError(
             "page.evaluate",
-            pageEvaluateExecutionTimeoutMs(),
+            executionTimeoutMs,
           );
         }
         if (isRuntimeEvaluateTransportTimeout(error)) {
@@ -3281,8 +3427,9 @@ class Page {
             this.#services,
             sessionId,
             "page.evaluate",
-            pageEvaluateTransportTimeoutMs(),
+            transportTimeoutMs,
             this.label,
+            options?.timeout !== undefined ? executionTimeoutMs : undefined,
           );
         }
         if (typeof expression === "function") {
@@ -3858,8 +4005,9 @@ class Page {
   async #withPage<T>(
     page: PageTarget,
     operation: (context: PageExecutionContext) => T | Promise<T>,
-    options: WithPageOptions = {},
+    options: WithPageOptions & { stopPendingNavigation?: boolean } = {},
   ): Promise<T> {
+    const { stopPendingNavigation, ...gateOptions } = options;
     let activeSessionId: string | undefined;
     try {
       return await this.#services.gate.withPage(
@@ -3868,7 +4016,7 @@ class Page {
           activeSessionId = context.sessionId;
           return operation(context);
         },
-        options,
+        gateOptions,
       );
     } catch (error) {
       if (
@@ -3886,6 +4034,7 @@ class Page {
           error.sessionId ?? activeSessionId,
         ),
         page,
+        { stopPendingNavigation },
       );
     }
   }
@@ -3915,6 +4064,7 @@ class Page {
   async #describeUnresponsivePage(
     error: PageUnresponsiveError,
     page: PageTarget,
+    options: { stopPendingNavigation?: boolean } = {},
   ): Promise<PageUnresponsiveError> {
     let url: string | undefined;
     try {
@@ -3952,6 +4102,15 @@ class Page {
         (error.method === "Page.captureScreenshot"
           ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry at most once; page.snapshot() and page.evaluate() work meanwhile, and page.evaluate() can read a canvas through canvas.toDataURL('image/png')."
           : "Retry the call once the Page has finished loading (page.waitForLoadState()), use page.snapshot() or page.evaluate() meanwhile, or continue on a new Page from task.newPage().");
+      return described;
+    }
+    if (options.stopPendingNavigation === false) {
+      described.stopped = false;
+      described.mayHaveLateEffects = false;
+      described.retryable = true;
+      described.message =
+        `${head}. No navigation was stopped because this call used an explicit read-only timeout (${error.waitedMs}ms). ` +
+        'A pending navigation or slow render may still be in progress; screenshot capture is read-only (no side effects) and safe to retry with a larger { timeout } or smaller { clip }, wait with page.waitForLoadState(), or stop a stuck navigation explicitly with page.cdp("Page.stopLoading").';
       return described;
     }
     const recovered = error.sessionId
@@ -4133,8 +4292,17 @@ class Page {
     }
   }
 
-  async #activate(targetId: string): Promise<void> {
-    await this.#services.cdp("Target.activateTarget", { targetId });
+  async #activate(targetId: string, timeoutMs?: number): Promise<void> {
+    if (timeoutMs !== undefined) {
+      await this.#services.cdp(
+        "Target.activateTarget",
+        { targetId },
+        undefined,
+        timeoutMs,
+      );
+    } else {
+      await this.#services.cdp("Target.activateTarget", { targetId });
+    }
     this.#services.setPreferredTarget(targetId);
   }
 }
@@ -4401,6 +4569,7 @@ function isProtocolExecutionTimeout(
     ) ||
       (error.message === "Internal error" &&
         timeoutMs !== undefined &&
+        timeoutMs >= 1_000 &&
         elapsedMs !== undefined &&
         elapsedMs >= timeoutMs - 100))
   );
@@ -4439,12 +4608,18 @@ async function recoverPageEvaluationTimeout(
   apiName: string,
   timeoutMs: number,
   label?: string,
+  executionTimeoutMs?: number,
 ): Promise<PageEvaluationTimeoutError> {
+  const budgetNote =
+    executionTimeoutMs !== undefined && executionTimeoutMs !== timeoutMs
+      ? ` (execution budget ${executionTimeoutMs}ms)`
+      : "";
   if (await pageEvaluationHealthProbe(services, sessionId)) {
     return new PageEvaluationTimeoutError(
-      `${apiName} timed out after ${timeoutMs}ms while waiting for page JavaScript. The Page is responsive, but the evaluation is still pending and may produce late side effects. Reload or close the Page when that would be unsafe.`,
+      `${apiName} timed out after ${timeoutMs}ms${budgetNote} while waiting for page JavaScript. The Page is responsive, but the evaluation is still pending and may produce late side effects. Reload or close the Page when that would be unsafe.`,
       {
         timeoutMs,
+        executionTimeoutMs,
         executionStopped: false,
         mayHaveLateEffects: true,
         pageResponsive: true,
@@ -4470,9 +4645,10 @@ async function recoverPageEvaluationTimeout(
     (await pageEvaluationHealthProbe(services, sessionId))
   ) {
     return new PageEvaluationTimeoutError(
-      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
+      `${apiName} timed out after ${timeoutMs}ms${budgetNote} and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
       {
         timeoutMs,
+        executionTimeoutMs,
         executionStopped: true,
         mayHaveLateEffects: true,
         pageResponsive: true,
@@ -4487,9 +4663,10 @@ async function recoverPageEvaluationTimeout(
   const recovered = await stopPendingNavigationInSession(services, sessionId);
   if (recovered !== "hung") {
     const error = new PageEvaluationTimeoutError(
-      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Reload or close the Page when that would be unsafe. Otherwise retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.`,
+      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms${budgetNote}: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Reload or close the Page when that would be unsafe. Otherwise retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.`,
       {
         timeoutMs,
+        executionTimeoutMs,
         executionStopped: false,
         mayHaveLateEffects: true,
         pageResponsive: true,
@@ -4501,9 +4678,10 @@ async function recoverPageEvaluationTimeout(
   }
 
   return new PageEvaluationTimeoutError(
-    `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms and the Page is still unresponsive, even after Page.stopLoading, so its renderer is probably hung. Execution could not be confirmed stopped; continue on a new Page from task.newPage(), or close this Page and open it again.`,
+    `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms${budgetNote} and the Page is still unresponsive, even after Page.stopLoading, so its renderer is probably hung. Execution could not be confirmed stopped; continue on a new Page from task.newPage(), or close this Page and open it again.`,
     {
       timeoutMs,
+      executionTimeoutMs,
       executionStopped: false,
       mayHaveLateEffects: true,
       pageResponsive: false,
@@ -4972,10 +5150,28 @@ function taskSpaceLocatorText(space: { id: number; name: string }): string {
   return space.name ? JSON.stringify(space.name) : String(space.id);
 }
 
+const BLANK_TAB_URLS = new Set([
+  "",
+  "about:blank",
+  "chrome://newtab",
+  "chrome://newtab/",
+  "chrome://new-tab-page",
+  "chrome://new-tab-page/",
+  "ego://newtab",
+  "ego://newtab/",
+]);
+
+/** Whether a tab URL represents an untouched blank/new-tab placeholder. */
+export function isBlankTabUrl(url: unknown): boolean {
+  if (url === undefined || url === null) return true;
+  if (typeof url !== "string") return false;
+  return BLANK_TAB_URLS.has(url.trim().toLowerCase());
+}
+
 /** Tabs still showing a blank document, such as an untouched SDK anchor. */
 function blankTabIds(tabs: RuntimeTab[]): string[] {
   return tabs
-    .filter((tab) => !tab.url || tab.url === "about:blank")
+    .filter((tab) => isBlankTabUrl(tab.url))
     .map((tab) => tab.targetId);
 }
 

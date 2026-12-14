@@ -4,6 +4,11 @@ import {
   invokeEgo,
   isEgoUserControlError,
 } from "./ego-errors.js";
+import {
+  assertCdpAllowed,
+  runWithProfileWideCdpAllowed,
+  type CdpSafetyOptions,
+} from "./cdp-safety-guard.js";
 
 const DEFAULT_RESPONSE_TIMEOUT_MS = 15000;
 
@@ -79,6 +84,8 @@ export class CdpRequestTimeoutError extends Error {
   readonly method: string;
   readonly timeoutMs: number;
   readonly sessionId?: string;
+  mayHaveLateEffects?: boolean;
+  retryable?: boolean;
 
   constructor(method: string, timeoutMs: number, sessionId?: string) {
     super(`CDP request timed out: ${method}`);
@@ -527,6 +534,7 @@ function rawCdp(
   params: any = {},
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
+  safetyOptions: CdpSafetyOptions = {},
 ) {
   const runtime = browserEgo();
   bindRuntimeCallbacks(runtime);
@@ -567,7 +575,13 @@ function rawCdp(
       },
     });
     try {
-      runtime.sendCDPMessage(payload);
+      if (safetyOptions.allowProfileWide === true) {
+        runWithProfileWideCdpAllowed(payload, () =>
+          runtime.sendCDPMessage(payload),
+        );
+      } else {
+        runtime.sendCDPMessage(payload);
+      }
     } catch (error) {
       clearTimeout(timer);
       pending.delete(id);
@@ -581,18 +595,23 @@ export async function browserCdp(
   params: any = {},
   sessionId = undefined,
   timeoutMs = responseTimeoutMs(),
+  safetyOptions: CdpSafetyOptions = {},
 ) {
+  const explicit = sessionId !== undefined;
+  const precheckSessionId =
+    explicit || BROWSER_LEVEL(method) ? sessionId : "__default_page_session__";
+  assertCdpAllowed(method, params, precheckSessionId, safetyOptions);
   // Test mock: cdpOverride bypasses everything including session injection.
   // Include the effective timeout so tests can verify timing contracts without
   // waiting for a real CDP deadline.
   if (state.cdpOverride) {
     return state.cdpOverride(method, params, sessionId, timeoutMs);
   }
-  const explicit = sessionId !== undefined;
   let effective = sessionId;
   if (!explicit && !BROWSER_LEVEL(method)) {
     effective = await ensureSession();
   }
+  assertCdpAllowed(method, params, effective, safetyOptions);
   const dialog =
     effective && !DIALOG_SAFE_METHOD(method) ? pendingDialog(effective) : null;
   if (dialog) {
@@ -601,18 +620,35 @@ export async function browserCdp(
     });
   }
   try {
-    const response = await rawCdp(method, params, effective, timeoutMs);
+    const response = await rawCdp(
+      method,
+      params,
+      effective,
+      timeoutMs,
+      safetyOptions,
+    );
     recordCommandState(method, params, effective, response);
     return response;
   } catch (error) {
     const lost = SESSION_LOST.test(error?.message || "");
-    if (lost && !explicit && !BROWSER_LEVEL(method)) {
+    if (
+      lost &&
+      !explicit &&
+      !BROWSER_LEVEL(method) &&
+      safetyOptions.allowProfileWide !== true
+    ) {
       const lostTargetId = effective
         ? sessionTargets.get(effective)
         : defaultTargetId;
       if (lostTargetId) clearTargetSession(lostTargetId);
       const fresh = await ensureSession(lostTargetId);
-      const response = await rawCdp(method, params, fresh, timeoutMs);
+      const response = await rawCdp(
+        method,
+        params,
+        fresh,
+        timeoutMs,
+        safetyOptions,
+      );
       recordCommandState(method, params, fresh, response);
       return response;
     }

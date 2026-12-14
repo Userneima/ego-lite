@@ -51,7 +51,14 @@ test("cdp routes a sessionId passed as the third argument", async () => {
 test("cdp keeps Target commands whose protocol params define sessionId", async () => {
   await withRecordedCdp(async (calls) => {
     await cdp("Target.detachFromTarget", { sessionId: "s1" });
-    await cdp("Target.sendMessageToTarget", { sessionId: "s1", message: "{}" });
+    await cdp("Target.sendMessageToTarget", {
+      sessionId: "s1",
+      message: JSON.stringify({
+        id: 1,
+        method: "Runtime.evaluate",
+        params: { expression: "1" },
+      }),
+    });
     assert.deepEqual(
       calls.map(({ method, params, sessionId }) => [
         method,

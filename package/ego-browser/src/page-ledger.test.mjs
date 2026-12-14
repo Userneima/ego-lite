@@ -11,7 +11,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { PageLedgerStore, runtimeInstanceId } from "../dist/src/page-ledger.js";
+import {
+  detectCallerSource,
+  PageLedgerStore,
+  runtimeInstanceId,
+} from "../dist/src/page-ledger.js";
 
 test("runtimeInstanceId is a pure browser-host identifier", () => {
   const first = runtimeInstanceId(42);
@@ -116,9 +120,11 @@ test("Page ref state survives a process restart but not a browser restart or Pag
 
 test("a newly created space atomically replaces stale state with agent page p1", async () => {
   await withTempLedger(async (rootDir) => {
+    const fixedIso = "2026-12-14T10:00:00.000Z";
     const store = new PageLedgerStore({
       rootDir,
       browserInstanceId: "browser-current",
+      now: () => Date.parse(fixedIso),
     });
     await store.addPage(7, "target-stale");
     await store.closePage(7, "p1");
@@ -134,6 +140,9 @@ test("a newly created space atomically replaces stale state with agent page p1",
     assert.deepEqual(await store.read(7), {
       browserInstanceId: "browser-current",
       spaceId: 7,
+      createdAt: fixedIso,
+      lastActivityAt: fixedIso,
+      source: detectCallerSource(),
       nextLabel: 2,
       usedLabels: ["p1"],
       releasedLabels: [],
@@ -336,12 +345,19 @@ test("expired ledgers from other browser instances are removed", async () => {
 
 test("writes use a complete ledger document", async () => {
   await withTempLedger(async (rootDir) => {
-    const store = new PageLedgerStore({ rootDir });
+    const fixedIso = "2026-12-14T10:00:00.000Z";
+    const store = new PageLedgerStore({
+      rootDir,
+      now: () => Date.parse(fixedIso),
+    });
     await store.addPage(5, "target-a");
 
     const parsed = await readLatest(rootDir, "space-5");
     assert.deepEqual(parsed, {
       spaceId: 5,
+      createdAt: fixedIso,
+      lastActivityAt: fixedIso,
+      source: detectCallerSource(),
       nextLabel: 2,
       usedLabels: ["p1"],
       releasedLabels: [],
@@ -1031,5 +1047,217 @@ test("an aborted reconcile writes nothing once its read returns late", async () 
       ["target-a"],
       "the stale tab list did not replace the ledger",
     );
+  });
+});
+
+test("lifecycle metadata tracks createdAt, updates lastActivityAt, and listSummaries scans read-only", async () => {
+  await withTempLedger(async (rootDir) => {
+    let clock = Date.parse("2026-12-14T10:00:00.000Z");
+    const store = new PageLedgerStore({
+      rootDir,
+      browserInstanceId: "browser-host:101",
+      now: () => clock,
+    });
+    await store.initializeCreatedSpace(12, "t1", {
+      spaceName: "audit-run",
+      source: "t3-code",
+    });
+    clock = Date.parse("2026-12-14T10:05:00.000Z");
+    await store.addPage(12, "t2", { openedBy: "unknown" });
+
+    // Legacy ledger without metadata remains readable in listSummaries
+    await writeFile(
+      join(rootDir, "space-99.json"),
+      JSON.stringify({
+        spaceId: 99,
+        nextLabel: 2,
+        usedLabels: ["p1"],
+        releasedLabels: [],
+        initialized: true,
+        userControlPending: true,
+        unmanagedTargets: {},
+        retainedTargets: [],
+        pages: { p1: { targetId: "t99", openedBy: "agent" } },
+      }),
+    );
+    // Foreign instance ledger must be ignored
+    await writeFile(
+      join(rootDir, "space-12@browser-host-other.1.json"),
+      JSON.stringify({
+        browserInstanceId: "browser-host:other",
+        spaceId: 12,
+        nextLabel: 2,
+        usedLabels: ["p1"],
+        releasedLabels: [],
+        initialized: true,
+        userControlPending: false,
+        unmanagedTargets: {},
+        retainedTargets: [],
+        pages: { p1: { targetId: "t-foreign", openedBy: "agent" } },
+      }),
+    );
+
+    const beforeFiles = (await readdir(rootDir)).sort();
+    const summaries = await store.listSummaries();
+    assert.deepEqual((await readdir(rootDir)).sort(), beforeFiles);
+
+    assert.deepEqual(summaries.get(12), {
+      spaceId: 12,
+      createdAt: "2026-12-14T10:00:00.000Z",
+      lastActivityAt: "2026-12-14T10:05:00.000Z",
+      spaceName: "audit-run",
+      source: "t3-code",
+      managedPageCount: 2,
+      agentPageCount: 1,
+      userControlPending: false,
+    });
+    assert.deepEqual(summaries.get(99), {
+      spaceId: 99,
+      managedPageCount: 1,
+      agentPageCount: 1,
+      userControlPending: true,
+    });
+  });
+});
+
+test("steady-state activity updates lastActivityAt when throttled interval passes and listSummaries flags locked latest versions", async () => {
+  await withTempLedger(async (rootDir) => {
+    let clock = Date.parse("2026-12-14T10:00:00.000Z");
+    const store = new PageLedgerStore({
+      rootDir,
+      browserInstanceId: "browser-host:101",
+      now: () => clock,
+      sleep: async () => {},
+    });
+    await store.initializeCreatedSpace(12, "t1", {
+      spaceName: "steady-run",
+      source: "t3-code",
+    });
+
+    // Steady-state reconcile before minInterval does not write
+    clock = Date.parse("2026-12-14T10:00:00.500Z");
+    await store.reconcile(12, ["t1"], {
+      touchActivity: true,
+      activityMinIntervalMs: 1_000,
+    });
+    assert.equal(
+      (await store.listSummaries()).get(12)?.lastActivityAt,
+      "2026-12-14T10:00:00.000Z",
+    );
+
+    // Steady-state reconcile after 5 minutes updates lastActivityAt while keeping createdAt
+    clock = Date.parse("2026-12-14T10:05:00.000Z");
+    await store.reconcile(12, ["t1"], {
+      touchActivity: true,
+      activityMinIntervalMs: 1_000,
+    });
+    let summary = (await store.listSummaries()).get(12);
+    assert.equal(summary?.createdAt, "2026-12-14T10:00:00.000Z");
+    assert.equal(summary?.lastActivityAt, "2026-12-14T10:05:00.000Z");
+
+    // touchActivity updates lastActivityAt after interval and preserves uninitialized spaces untouched
+    clock = Date.parse("2026-12-14T10:06:00.000Z");
+    assert.equal(await store.touchActivity(12, { minIntervalMs: 1_000 }), true);
+    assert.equal(
+      await store.touchActivity(999, { minIntervalMs: 1_000 }),
+      false,
+    );
+    summary = (await store.listSummaries()).get(12);
+    assert.equal(summary?.lastActivityAt, "2026-12-14T10:06:00.000Z");
+
+    // Locked newest version must NOT fall back to older version
+    const latestFile = (await readdir(rootDir))
+      .filter((n) => n.startsWith("space-12@browser-host-101."))
+      .sort()
+      .at(-1);
+    const latestSeq = Number(/\.(\d+)\.json$/.exec(latestFile)[1]);
+    const olderRaw = await readFile(join(rootDir, latestFile), "utf8");
+    const lockedFile = `space-12@browser-host-101.${latestSeq + 1}.json`;
+    await writeFile(join(rootDir, lockedFile), olderRaw);
+    const lockedStore = new PageLedgerStore({
+      rootDir,
+      browserInstanceId: "browser-host:101",
+      now: () => clock,
+      sleep: async () => {},
+      async read(path) {
+        if (path.endsWith(lockedFile)) {
+          const err = new Error("operation not permitted");
+          err.code = "EPERM";
+          throw err;
+        }
+        return readFile(path, "utf8");
+      },
+    });
+    const lockedSummary = (await lockedStore.listSummaries()).get(12);
+    assert.deepEqual(lockedSummary, {
+      spaceId: 12,
+      managedPageCount: null,
+      agentPageCount: null,
+      userControlPending: null,
+      locked: true,
+    });
+  });
+});
+
+test("metadata-only reconcile preserving activity does not drop concurrently added pages", async () => {
+  await withTempLedger(async (rootDir) => {
+    let clock = Date.parse("2026-12-14T10:00:00.000Z");
+    const setup = new PageLedgerStore({
+      rootDir,
+      browserInstanceId: "browser-host:101",
+      now: () => clock,
+      sleep: async () => {},
+    });
+    await setup.initializeCreatedSpace(12, "t1", {
+      spaceName: "concurrent-space",
+      source: "t3-code",
+    });
+
+    clock = Date.parse("2026-12-14T10:05:00.000Z");
+    let pausedFirstRead = false;
+    let unblockFirstRead;
+    const waitFirstRead = new Promise((resolve) => {
+      unblockFirstRead = resolve;
+    });
+    let notifyFirstReadStarted;
+    const firstReadStarted = new Promise((resolve) => {
+      notifyFirstReadStarted = resolve;
+    });
+
+    const storeA = new PageLedgerStore({
+      rootDir,
+      browserInstanceId: "browser-host:101",
+      now: () => clock,
+      sleep: async () => {},
+      async read(path) {
+        const content = await readFile(path, "utf8");
+        if (!pausedFirstRead) {
+          pausedFirstRead = true;
+          notifyFirstReadStarted();
+          await waitFirstRead;
+        }
+        return content;
+      },
+    });
+    const storeB = new PageLedgerStore({
+      rootDir,
+      browserInstanceId: "browser-host:101",
+      now: () => clock,
+      sleep: async () => {},
+    });
+
+    const reconcilePromise = storeA.reconcile(12, ["t1"], {
+      touchActivity: true,
+      activityMinIntervalMs: 1_000,
+    });
+    await firstReadStarted;
+    // Concurrently add p2 (t2) while storeA holds an older t1-only tab list
+    await storeB.addPage(12, "t2", { openedBy: "agent" });
+    unblockFirstRead();
+
+    const result = await reconcilePromise;
+    assert.equal(result.pages.p1?.targetId, "t1");
+    assert.equal(result.pages.p2?.targetId, "t2");
+    assert.equal(result.lastActivityAt, "2026-12-14T10:05:00.000Z");
   });
 });
