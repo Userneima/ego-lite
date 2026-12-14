@@ -1,7 +1,11 @@
 import { parse } from "acorn";
 
 import { browserCdp } from "./browser-runtime.js";
-import { assertCdpAllowed, type CdpSafetyOptions } from "./cdp-safety-guard.js";
+import {
+  assertCdpAllowed,
+  filterExtensionTargetsFromResult,
+  type CdpSafetyOptions,
+} from "./cdp-safety-guard.js";
 import { state } from "./state.js";
 
 let hasWarnedAboutFunctionJs = false;
@@ -78,7 +82,7 @@ export async function cdp(
     // the caller still relies on for drainEvents().
     state.networkDomainEnabled = method === "Network.enable";
   }
-  return result;
+  return filterExtensionTargetsFromResult(method, result, safetyOptions);
 }
 
 // The only CDP commands whose protocol parameters include sessionId. On the

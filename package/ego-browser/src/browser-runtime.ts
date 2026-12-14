@@ -6,6 +6,8 @@ import {
 } from "./ego-errors.js";
 import {
   assertCdpAllowed,
+  forgetKnownTargetId,
+  registerKnownTargetInfo,
   runWithProfileWideCdpAllowed,
   type CdpSafetyOptions,
 } from "./cdp-safety-guard.js";
@@ -149,8 +151,13 @@ export function isCdpRequestTimeoutError(
   );
 }
 
-/** A CDP command error carrying the session it was addressed to. */
-export type CdpCommandError = Error & { sessionId?: string };
+/** A CDP command error carrying the method, protocol error details, and session. */
+export type CdpCommandError = Error & {
+  sessionId?: string;
+  method?: string;
+  code?: number;
+  data?: unknown;
+};
 
 /** The CDP session that issued a failed command is gone. */
 export function isSessionLostError(error: unknown): error is CdpCommandError {
@@ -1676,12 +1683,39 @@ function handleMessage(message) {
     }
     pending.delete(data.id);
     if (data.error) {
+      const rawMessage =
+        typeof data.error === "string"
+          ? data.error
+          : typeof data.error.message === "string" &&
+              data.error.message.length > 0
+            ? data.error.message
+            : String(data.error);
+      const detail =
+        typeof data.error?.data === "string" &&
+        data.error.data.trim().length > 0
+          ? ` (${data.error.data.trim()})`
+          : "";
+      const prefix =
+        entry.method && !rawMessage.startsWith(`${entry.method}:`)
+          ? `${entry.method}: `
+          : "";
       const error: CdpCommandError = new Error(
-        data.error.message || data.error,
+        `${prefix}${rawMessage}${detail}`,
       );
+      if (entry.method) error.method = entry.method;
+      if (typeof data.error?.code === "number") error.code = data.error.code;
+      if (data.error?.data !== undefined) error.data = data.error.data;
       if (entry.sessionId) error.sessionId = entry.sessionId;
       entry.reject(error);
       return;
+    }
+    if (
+      entry.method === "Target.getTargets" &&
+      Array.isArray(data.result?.targetInfos)
+    ) {
+      for (const info of data.result.targetInfos) {
+        registerKnownTargetInfo(info);
+      }
     }
     if (userControlProbeState === "stopped") {
       // A successful command proves control has returned. Re-arm detection so a
@@ -1702,11 +1736,20 @@ function handleMessage(message) {
         ? sessionTargets.get(data.params.sessionId)
         : undefined);
     if (targetId) {
+      if (data.method === "Target.targetDestroyed") {
+        forgetKnownTargetId(targetId);
+      }
       clearTargetSessionTree(targetId, {
         remove: data.method === "Target.targetDestroyed",
       });
     }
+  } else if (
+    data.method === "Target.targetCreated" ||
+    data.method === "Target.targetInfoChanged"
+  ) {
+    registerKnownTargetInfo(data.params?.targetInfo);
   } else if (data.method === "Target.attachedToTarget") {
+    registerKnownTargetInfo(data.params?.targetInfo);
     const sessionId = data.params?.sessionId;
     const targetId = data.params?.targetInfo?.targetId;
     const targetType = data.params?.targetInfo?.type;

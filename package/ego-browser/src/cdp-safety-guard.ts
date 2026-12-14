@@ -5,6 +5,7 @@ export type ProfileWideCdpCategory =
   | "clear_cache"
   | "read_all_cookies"
   | "clear_storage"
+  | "extension_target"
   | "unverified_tunnel";
 
 export type CdpSafetyOptions = {
@@ -42,6 +43,67 @@ type ProfileWideAllowance = {
 
 const profileWideAllowance = new AsyncLocalStorage<ProfileWideAllowance>();
 const RAW_SEND_GUARDED = Symbol.for("egoBrowser.rawSendCdpGuarded");
+const knownExtensionTargetIds = new Set<string>();
+
+export function isExtensionTargetUrl(url: unknown): boolean {
+  return (
+    typeof url === "string" &&
+    url.trim().toLowerCase().startsWith("chrome-extension://")
+  );
+}
+
+export function registerKnownTargetInfo(info: unknown): void {
+  if (!info || typeof info !== "object") return;
+  const record = info as { targetId?: unknown; url?: unknown };
+  if (typeof record.targetId !== "string" || record.targetId.length === 0) {
+    return;
+  }
+  if (isExtensionTargetUrl(record.url)) {
+    knownExtensionTargetIds.add(record.targetId);
+  } else if (typeof record.url === "string") {
+    knownExtensionTargetIds.delete(record.targetId);
+  }
+}
+
+export function forgetKnownTargetId(targetId: unknown): void {
+  if (typeof targetId === "string" && targetId.length > 0) {
+    knownExtensionTargetIds.delete(targetId);
+  }
+}
+
+export function resetKnownExtensionTargetsForTest(): void {
+  knownExtensionTargetIds.clear();
+}
+
+export function filterExtensionTargetsFromResult<T>(
+  method: string,
+  result: T,
+  options?: CdpSafetyOptions,
+): T {
+  if (
+    method !== "Target.getTargets" ||
+    !result ||
+    typeof result !== "object" ||
+    !Array.isArray((result as { targetInfos?: unknown[] }).targetInfos)
+  ) {
+    return result;
+  }
+  const targetInfos = (result as unknown as { targetInfos: unknown[] })
+    .targetInfos;
+  for (const item of targetInfos) {
+    registerKnownTargetInfo(item);
+  }
+  if (options?.allowProfileWide === true) return result;
+  return {
+    ...(result as Record<string, unknown>),
+    targetInfos: targetInfos.filter(
+      (item) =>
+        !item ||
+        typeof item !== "object" ||
+        !isExtensionTargetUrl((item as { url?: unknown }).url),
+    ),
+  } as T;
+}
 
 function hasNonEmptyUrlsParam(
   params: Record<string, unknown> | undefined,
@@ -98,6 +160,18 @@ export function classifyProfileWideCdp(
           "nested Target.sendMessageToTarget tunnels deeper than 2 levels cannot be statically verified as site-scoped.",
         remedy:
           "Send the inner CDP command directly through page.cdp() or task.cdp() on the target session instead.",
+      };
+    }
+    if (
+      typeof params?.targetId === "string" &&
+      knownExtensionTargetIds.has(params.targetId)
+    ) {
+      return {
+        category: "extension_target",
+        reason:
+          "this targets an installed browser extension across the shared profile instead of a regular page.",
+        remedy:
+          "Drive regular TaskSpace pages instead, or pass { allowProfileWide: true } after explicit user approval.",
       };
     }
     if (typeof params?.message !== "string") {
@@ -213,6 +287,40 @@ export function classifyProfileWideCdp(
       }
       return null;
     }
+    case "Target.attachToBrowserTarget":
+      return {
+        category: "extension_target",
+        reason:
+          "attaching to the browser target exposes extension targets across the shared profile.",
+        remedy: "Use page.cdp() or task.cdp() on regular targets instead.",
+      };
+    case "Target.createTarget":
+      if (isExtensionTargetUrl(params?.url)) {
+        return {
+          category: "extension_target",
+          reason:
+            "this opens a browser extension target across the shared profile instead of a regular page.",
+          remedy:
+            "Open regular HTTP(S) pages instead, or pass { allowProfileWide: true } after explicit user approval.",
+        };
+      }
+      return null;
+    case "Target.attachToTarget":
+    case "Target.activateTarget":
+    case "Target.closeTarget":
+      if (
+        typeof params?.targetId === "string" &&
+        knownExtensionTargetIds.has(params.targetId)
+      ) {
+        return {
+          category: "extension_target",
+          reason:
+            "this accesses an installed browser extension target across the shared profile.",
+          remedy:
+            "Operate regular TaskSpace pages instead, or pass { allowProfileWide: true } after explicit user approval.",
+        };
+      }
+      return null;
     default:
       return null;
   }

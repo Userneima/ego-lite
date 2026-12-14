@@ -29,7 +29,11 @@ import {
   type FileChooserOpenedEvent,
 } from "./browser-runtime.js";
 import { assertNoSessionIdInParams, runtimeValue } from "./cdp-eval.js";
-import { assertCdpAllowed, type CdpSafetyOptions } from "./cdp-safety-guard.js";
+import {
+  assertCdpAllowed,
+  filterExtensionTargetsFromResult,
+  type CdpSafetyOptions,
+} from "./cdp-safety-guard.js";
 import { withTemporaryClipboardText } from "./clipboard.js";
 import {
   captureScreenshotForSession,
@@ -952,6 +956,13 @@ const rollbackCreatedTaskSpaceToken = Symbol("rollbackCreatedTaskSpace");
 const describeMissingPageToken = Symbol("describeMissingPage");
 const finishedTaskToken = Symbol("finishedTask");
 const touchRoundToken = Symbol("touchRound");
+const pageWaiterStateToken = Symbol("pageWaiterState");
+
+type PageWaiterState = {
+  pendingFileChooser?: PendingFileChooser;
+  pendingDownload?: PendingDownload;
+  activeDownload?: Promise<void>;
+};
 /** Gate mode for work that may run alongside other Pages of the same space. */
 const SHARED = { mode: "shared" } as const;
 
@@ -1170,6 +1181,7 @@ class TaskSpace {
   #userPage?: Page | UnmanagedPage;
   /** Labels requested through the legacy adopt(page, { as }) in this process. */
   readonly #legacyLabels = new Map<string, string>();
+  readonly #pageWaiters = new Map<string, PageWaiterState>();
   #stopBrowserEvents?: () => void;
   #backgroundDiscoveryInitialized = false;
   #finished = false;
@@ -1216,6 +1228,16 @@ class TaskSpace {
     touchRoundSpace(this.id, this.name ?? "", (signal) =>
       this.#roundStatus(signal),
     );
+  }
+
+  /** Return shared file-chooser and download waiter state for one canonical label. Internal. */
+  [pageWaiterStateToken](label: string): PageWaiterState {
+    let waiters = this.#pageWaiters.get(label);
+    if (!waiters) {
+      waiters = {};
+      this.#pageWaiters.set(label, waiters);
+    }
+    return waiters;
   }
 
   /** The tab active at the most recent claim/takeover boundary, if any. */
@@ -1679,13 +1701,16 @@ class TaskSpace {
         "task.cdp only supports Target. and Browser. commands",
       );
     }
-    return this.#sharedSpace(() =>
+    const result = await this.#sharedSpace(() =>
       options.allowProfileWide !== undefined
         ? this.#services.cdp(method, params, undefined, options.timeout, {
             allowProfileWide: options.allowProfileWide,
           })
         : this.#services.cdp(method, params, undefined, options.timeout),
     );
+    return filterExtensionTargetsFromResult(method, result, {
+      allowProfileWide: options.allowProfileWide,
+    });
   }
 
   /**
@@ -1951,8 +1976,16 @@ class TaskSpace {
       return;
     }
 
-    void this.#services.gate
-      .withSpace(
+    void (async () => {
+      const localBefore = await this.#services.ledger.read(this.id);
+      if (
+        !labelForTarget(localBefore, info.openerId) ||
+        labelForTarget(localBefore, info.targetId) ||
+        Object.hasOwn(localBefore.unmanagedTargets, info.targetId)
+      ) {
+        return;
+      }
+      await this.#services.gate.withSpace(
         this.id,
         async () => {
           const before = await this.#services.ledger.read(this.id);
@@ -1968,10 +2001,10 @@ class TaskSpace {
           });
         },
         SHARED,
-      )
-      .catch(() => {
-        // The next task.tabs() reconciliation remains the fallback.
-      });
+      );
+    })().catch(() => {
+      // The next task.tabs() reconciliation remains the fallback.
+    });
   }
 
   async #recoverExistingChildPages(): Promise<void> {
@@ -2186,9 +2219,10 @@ class Page {
   readonly #services: PageModelServices;
   #targetId?: string;
   #openedBy?: PageOrigin;
-  #pendingFileChooser?: PendingFileChooser;
-  #pendingDownload?: PendingDownload;
-  #activeDownload?: Promise<void>;
+
+  get #waiters(): PageWaiterState {
+    return this.#task[pageWaiterStateToken](this.label);
+  }
 
   constructor(
     task: TaskSpace,
@@ -2595,7 +2629,7 @@ class Page {
   }
 
   #waitForDownload(timeoutMs: number): Promise<Download> {
-    if (this.#pendingDownload || this.#activeDownload) {
+    if (this.#waiters.pendingDownload || this.#waiters.activeDownload) {
       throw new Error("this Page already has an active download wait");
     }
     const pending: PendingDownload = {
@@ -2615,26 +2649,26 @@ class Page {
         });
       })(),
     };
-    this.#pendingDownload = pending;
+    this.#waiters.pendingDownload = pending;
     return (async () => {
       let armed: ArmedDownload | undefined;
       try {
         armed = await pending.arm;
         const artifact = await armed.interception.event;
         const active = artifact.finished.finally(() => {
-          if (this.#activeDownload === active) {
-            this.#activeDownload = undefined;
+          if (this.#waiters.activeDownload === active) {
+            this.#waiters.activeDownload = undefined;
           }
         });
-        this.#activeDownload = active;
+        this.#waiters.activeDownload = active;
         void active.catch(() => {});
         return new Download(this, artifact);
       } catch (error) {
         if (armed) await armed.interception.dispose(asError(error));
         throw error;
       } finally {
-        if (this.#pendingDownload === pending) {
-          this.#pendingDownload = undefined;
+        if (this.#waiters.pendingDownload === pending) {
+          this.#waiters.pendingDownload = undefined;
         }
       }
     })();
@@ -2880,20 +2914,24 @@ class Page {
           await this.#activate(page.targetId);
         }
         try {
-          return options.allowProfileWide !== undefined
-            ? await this.#services.cdp(
-                method,
-                params,
-                sessionId,
-                options.timeout,
-                { allowProfileWide: options.allowProfileWide },
-              )
-            : await this.#services.cdp(
-                method,
-                params,
-                sessionId,
-                options.timeout,
-              );
+          const result =
+            options.allowProfileWide !== undefined
+              ? await this.#services.cdp(
+                  method,
+                  params,
+                  sessionId,
+                  options.timeout,
+                  { allowProfileWide: options.allowProfileWide },
+                )
+              : await this.#services.cdp(
+                  method,
+                  params,
+                  sessionId,
+                  options.timeout,
+                );
+          return filterExtensionTargetsFromResult(method, result, {
+            allowProfileWide: options.allowProfileWide,
+          });
         } finally {
           // Raw CDP can navigate or mutate the document, so existing refs are no
           // longer safe even when the command looked observational.
@@ -3265,7 +3303,7 @@ class Page {
   ): Promise<FileChooser> {
     validatePublicApiOptions("Page.waitForFileChooser", options);
     const timeoutMs = options.timeout ?? 10_000;
-    if (this.#pendingFileChooser) {
+    if (this.#waiters.pendingFileChooser) {
       throw new Error("this Page is already waiting for a file chooser");
     }
 
@@ -3283,7 +3321,7 @@ class Page {
         });
       })(),
     };
-    this.#pendingFileChooser = pending;
+    this.#waiters.pendingFileChooser = pending;
     return (async () => {
       let armed: ArmedFileChooser | undefined;
       try {
@@ -3294,8 +3332,8 @@ class Page {
         if (armed) await armed.interception.dispose(asError(error));
         throw error;
       } finally {
-        if (this.#pendingFileChooser === pending) {
-          this.#pendingFileChooser = undefined;
+        if (this.#waiters.pendingFileChooser === pending) {
+          this.#waiters.pendingFileChooser = undefined;
         }
       }
     })();
@@ -3720,7 +3758,7 @@ class Page {
       sessionTimeoutMs?: number;
     } = {},
   ): Promise<{ value: T; receipt: PageActionReceipt }> {
-    const explicitDownload = this.#pendingDownload;
+    const explicitDownload = this.#waiters.pendingDownload;
     const armedDownload = explicitDownload
       ? await explicitDownload.arm
       : undefined;
@@ -3728,7 +3766,7 @@ class Page {
       throw new Error("download waiter belongs to a different Page");
     }
     const explicitFileChooser = guardFileChooser
-      ? this.#pendingFileChooser
+      ? this.#waiters.pendingFileChooser
       : undefined;
     if (explicitFileChooser) {
       const armed = await explicitFileChooser.arm;
